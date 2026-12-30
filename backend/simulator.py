@@ -1,87 +1,112 @@
+"""Runs the shop live in the background and tells open dashboards about each sale."""
 import asyncio
-import random
-import numpy as np
+import logging
+import uuid
+from contextlib import suppress
 from datetime import datetime
+
 from sqlalchemy import text
+
+from config import CATCHUP_DAYS, DB_SCHEMA, HISTORY_DAYS, TZ
 from database import engine
+from migrate import migrate
+from store import fill_gap, fill_history, load_shop, save_orders, save_stock
 from websocket_manager import manager
 
-async def run_simulation():
-    print(f"🚀 Simulation Started (Authentic Corner Shop Mode)...")
-    
+logger = logging.getLogger("simulator")
+SETUP_LOCK = 748_201
+SERVER = uuid.uuid4().hex  # one simulator at a time, even if several servers are running
+
+
+def sale_message(shop, order_id: int, order: list[dict]) -> dict:
+    products = {p["sku_id"]: p for p in shop.products}
+    return {
+        "type": "SALE", "order_id": order_id, "time": order[0]["sales_date"].isoformat(),
+        "total": round(sum(line["total_price"] for line in order), 2),
+        "items": [{"name": products[line["sku_id"]]["product_name"],
+                   "category": products[line["sku_id"]]["category"],
+                   "units": line["units_sold"]} for line in order],
+    }
+
+
+def set_up() -> int | None:
+    """First start: create the tables and a history. Everything is saved at once
+    or not at all. Returns None if the shop already exists."""
+    with engine.begin() as conn:
+        conn.execute(text("SELECT pg_advisory_xact_lock(:id)"), {"id": SETUP_LOCK})
+        exists = conn.execute(text("SELECT to_regclass(:view)"),
+                              {"view": f'"{DB_SCHEMA}".order_lines'}).scalar()
+        if exists:
+            return None
+        migrate(conn)
+        return fill_history(conn, HISTORY_DAYS, commit=False)
+
+
+def hold_lease(seconds: int) -> bool:
+    """Become, or stay, the one server that runs the simulator."""
+    with engine.begin() as conn:
+        return conn.execute(text("""
+            INSERT INTO simulator_lease (id, holder, expires)
+            VALUES (1, :me, NOW() + :s * INTERVAL '1 second')
+            ON CONFLICT (id) DO UPDATE SET holder = EXCLUDED.holder, expires = EXCLUDED.expires
+            WHERE simulator_lease.holder = :me OR simulator_lease.expires < NOW()
+            RETURNING 1
+        """), {"me": SERVER, "s": seconds}).scalar() is not None
+
+
+def release_lease() -> None:
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM simulator_lease WHERE holder = :me"), {"me": SERVER})
+
+
+def catch_up():
+    with engine.connect() as conn:
+        added = fill_gap(conn, CATCHUP_DAYS)
+        return added, load_shop(conn)
+
+
+def serve_one(shop) -> dict | None:
+    order = shop.serve_customer(datetime.now(TZ))
+    with engine.begin() as conn:
+        order_ids = save_orders(conn, [order] if order else [])
+        save_stock(conn, shop, {line["sku_id"] for line in order})
+    return sale_message(shop, order_ids[0], order) if order else None
+
+
+async def trade() -> None:
+    if not await asyncio.to_thread(hold_lease, 300):
+        logger.info("Another server is running the simulator; waiting.")
+        await asyncio.sleep(20)
+        return
+    added, shop = await asyncio.to_thread(catch_up)
+    logger.info("Caught up on %s orders", added)
+    await manager.broadcast({"type": "REFRESH"})
     while True:
-        try:
-            # HEARTBEAT: Send a PING to keep Render connection alive while we wait
-            await manager.broadcast({"type": "PING"})
+        wait = shop.seconds_to_next(datetime.now(TZ))
+        while wait > 0:
+            if not await asyncio.to_thread(hold_lease, 60):
+                return
+            await asyncio.sleep(min(wait, 20))
+            wait -= 20
+        message = await asyncio.to_thread(serve_one, shop)
+        if message:
+            await manager.broadcast(message)
 
-            with engine.connect() as conn:
-                # 1. Randomize Basket Size (1-3 items)
-                num_items = random.choices([1, 2, 3], weights=[70, 20, 10])[0]
 
-                # 2. Pick distinct products from your database
-                query = text(f"""
-                    SELECT sku_id, product_name, base_price 
-                    FROM sku_master 
-                    ORDER BY RANDOM() 
-                    LIMIT {num_items}
-                """)
-                rows = conn.execute(query).fetchall()
-
-                total_basket_price = 0
-                item_names = []
-
-                for row in rows:
-                    sku_id, product_name, base_price = row
-                    
-                    # 3. Units & Pricing logic
-                    units_sold = random.choices([1, 2], weights=[90, 10])[0]
-                    price_variation = np.random.uniform(0.99, 1.01)
-                    sell_price = round(float(base_price) * price_variation, 2)
-                    line_total = round(units_sold * sell_price, 2)
-                    
-                    total_basket_price += line_total
-                    item_names.append(f"{units_sold}x {product_name}")
-
-                    # 4. Record to Database (Using full timestamp for hourly charts)
-                    # This ensures data is PERSISTENT and doesn't reset on refresh
-                    conn.execute(text("""
-                        INSERT INTO sales_transactions 
-                        (sales_date, sku_id, store_id, units_sold, unit_price, total_price, discount, channel)
-                        VALUES 
-                        (:sales_date, :sku_id, :store_id, :units_sold, :unit_price, :total_price, :discount, :channel)
-                    """), {
-                        "sales_date": datetime.now(), 
-                        "sku_id": sku_id,
-                        "store_id": "STORE_MAIN",
-                        "units_sold": units_sold,
-                        "unit_price": sell_price,
-                        "total_price": line_total,
-                        "discount": 0,
-                        "channel": "Retail"
-                    })
-                
-                # Commit the transaction to the database
-                conn.commit()
-
-                # 5. Broadcast to Dashboard via WebSocket
-                timestamp = datetime.now().strftime("%H:%M:%S")
-                summary = f"New Customer: {', '.join(item_names)}"
-                
-                await manager.broadcast({
-                    "type": "SALE",
-                    "message": summary,
-                    "total_price": round(total_basket_price, 2),
-                    "time": timestamp
-                })
-                
-                print(f"📡 Broadcasted: {summary} (₹{total_basket_price})")
-
-            # 6. TIMING: Wait between customers
-            # Shortened slightly for testing, change to (120, 300) for "Slow" mode later
-            wait_time = random.randint(30, 60) 
-            print(f"Next customer in {wait_time}s...")
-            await asyncio.sleep(wait_time)
-
-        except Exception as e:
-            print(f"⚠️ Simulation Error: {e}")
-            await asyncio.sleep(10)
+async def run_simulation() -> None:
+    ready = False
+    try:
+        while True:
+            try:
+                if not ready:
+                    created = await asyncio.to_thread(set_up)
+                    if created is not None:
+                        logger.info("Opened a new shop with %s past orders", created)
+                    ready = True
+                await trade()
+            except Exception:
+                logger.exception("Simulator stopped; retrying in 15 seconds")
+                await asyncio.sleep(15)
+    finally:
+        with suppress(Exception):
+            release_lease()
