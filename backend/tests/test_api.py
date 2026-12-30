@@ -71,7 +71,7 @@ def test_database_problem_is_an_error_not_zero_sales(client, conn):
     conn.execute(text("DROP VIEW order_lines"))
     conn.commit()
     response = client.get("/overview")
-    assert response.status_code == 503 and "migrate.py" in response.json()["detail"]
+    assert response.status_code == 503 and response.json()["starting"] is True
 
 
 def test_rupees_use_indian_grouping():

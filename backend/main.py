@@ -44,9 +44,8 @@ def database_error(_, error: SQLAlchemyError):
     """Say that something is wrong instead of showing zero sales."""
     logger.error("Database error: %s", error)
     missing = "order_lines" in str(error) or "inventory" in str(error)
-    detail = ("The database needs upgrading: run migrate.py." if missing
-              else "The database is unavailable.")
-    return JSONResponse({"detail": detail}, status_code=503)
+    detail = "The shop is being set up." if missing else "The database is unavailable."
+    return JSONResponse({"detail": detail, "starting": missing}, status_code=503)
 
 
 @app.exception_handler(ValueError)

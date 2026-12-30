@@ -22,5 +22,5 @@ if __name__ == "__main__":
         conn.commit()
         added = fill_history(conn, args.days, rng=np.random.default_rng(args.seed))
         print(f"Added {added:,} simulated orders.")
-    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+    with engine.begin() as conn:
         conn.execute(text("ANALYZE sales_transactions"))

@@ -11,17 +11,18 @@ url = os.getenv("TEST_DATABASE_URL", "")
 if "test" not in url.rsplit("/", 1)[-1]:
     pytest.exit("Set TEST_DATABASE_URL to a database whose name contains 'test'.", returncode=2)
 os.environ["DATABASE_URL"] = url
+os.environ["DB_SCHEMA"] = "pulse_test"
 os.environ["RUN_SIMULATOR"] = "0"
 
 
 @pytest.fixture
 def conn():
     """An empty database for each test."""
+    from config import DB_SCHEMA
     from database import engine
     with engine.connect() as c:
-        c.execute(text("DROP VIEW IF EXISTS order_lines"))
-        c.execute(text("DROP TABLE IF EXISTS sku_master, sales_transactions, inventory"))
-        c.execute(text("DROP SEQUENCE IF EXISTS order_id_seq"))
+        c.execute(text(f"DROP SCHEMA IF EXISTS {DB_SCHEMA} CASCADE"))
+        c.execute(text(f"CREATE SCHEMA {DB_SCHEMA}"))
         c.commit()
         yield c
 

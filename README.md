@@ -61,8 +61,7 @@ python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\act
 pip install -r requirements-dev.txt
 export DATABASE_URL=postgresql://postgres:postgres@localhost:5432/fmcg
 # Windows PowerShell: $env:DATABASE_URL="postgresql://postgres:postgres@localhost:5432/fmcg"
-python seed.py --days 120       # creates the tables and 120 days of history
-python run_all.py               # http://localhost:8000/docs
+python run_all.py               # http://localhost:8000/docs; the first start creates 120 days of history
 ```
 
 In a second terminal:
@@ -80,25 +79,19 @@ docker compose exec db createdb -U postgres fmcg_test
 cd backend && TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/fmcg_test pytest
 ```
 
-## Upgrade an existing database
+## Deploying
 
-Back it up, then run this from `backend/` with `DATABASE_URL` set to that database:
+Set `DATABASE_URL` on the server and start `main:app`. The first start creates everything in a schema called `pulse` and adds 120 days of simulated history, which takes a minute or so. Other tables in the database are not read or changed.
 
-```bash
-python migrate.py --dry-run     # shows the result, saves nothing
-python migrate.py
-python seed.py --days 120       # optional: fills the hours when the server was asleep
-```
-
-The upgrade gives each basket an order ID, stores times with their time zone, and adds costs, stock and indexes. It deletes no sales. Do it **before** deploying the new backend; the previous version keeps working on the upgraded database. Run `migrate.py` once more after deploying, to include any sales the old version recorded in between.
-
-Daily totals imported from CSV (`store_id = 'INITIAL_LOAD'`) stay in the database, but aren't customer orders, so the dashboard leaves them out.
+To keep sales recorded by version 1 of this project instead, back up the database, run `DB_SCHEMA=public python migrate.py --dry-run` from `backend/`, then the same without `--dry-run`, then `DB_SCHEMA=public python seed.py --days 120` to fill the hours when the server was asleep. Set `DB_SCHEMA=public` on the server before deploying.
 
 ## Settings
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `DATABASE_URL` | required | PostgreSQL address |
+| `DB_SCHEMA` | `pulse` | Schema that holds the shop's tables |
+| `HISTORY_DAYS` | `120` | Days of history created on the first start |
 | `ORDERS_PER_DAY` | `1000` | Customers on an average day |
 | `CATCHUP_DAYS` | `14` | Most days of missed sales to fill in after the server wakes |
 | `RUN_SIMULATOR` | `1` | `0` stops new sales |
@@ -118,7 +111,7 @@ backend/
   analytics.py     SQL behind the dashboard
   forecasting.py   forecasts and restocking advice
   ask.py           plain-English questions
-  migrate.py       creates or upgrades the database
+  migrate.py       creates or upgrades the tables
   generate_history.ipynb   the notebook that made the first dataset
 frontend/src/
   pages/           one file per page

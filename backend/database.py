@@ -1,6 +1,6 @@
 from sqlalchemy import create_engine, event
 
-from config import DATABASE_URL
+from config import DATABASE_URL, DB_SCHEMA
 
 
 def normalise_url(url: str) -> str:
@@ -20,10 +20,10 @@ if not DATABASE_URL:
 engine = create_engine(normalise_url(DATABASE_URL), pool_pre_ping=True, pool_recycle=300)
 
 
-@event.listens_for(engine, "connect")
-def tune(connection, _):
-    """Compiling queries (JIT) costs more time than it saves at this size."""
-    with connection.cursor() as cursor:
-        cursor.execute("SET jit = off")
-        cursor.execute("SET work_mem = '16MB'")
-    connection.commit()
+@event.listens_for(engine, "begin")
+def prepare(connection) -> None:
+    """Applies to one transaction only, so it is safe with connection poolers."""
+    connection.exec_driver_sql(f'SET LOCAL search_path TO "{DB_SCHEMA}"')
+    # Compiling queries (JIT) costs more time than it saves at this size.
+    connection.exec_driver_sql("SET LOCAL jit = off")
+    connection.exec_driver_sql("SET LOCAL work_mem = '16MB'")

@@ -35,7 +35,10 @@ export function useApi(path) {
       clearTimeout(slow)
       const body = await response.json().catch(() => null)
       if (controller.signal.aborted) return
-      if (response.ok) {
+      if (body?.starting) {
+        setState((s) => ({ ...s, waking: true }))
+        retry = setTimeout(load, 5000)
+      } else if (response.ok) {
         setState({ path, data: body, error: null, waking: false })
       } else {
         const detail = typeof body?.detail === 'string' ? body.detail : 'Something went wrong.'

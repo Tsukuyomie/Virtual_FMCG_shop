@@ -3,6 +3,13 @@ import os
 from zoneinfo import ZoneInfo
 
 DATABASE_URL = os.getenv("DATABASE_URL", "")
+# The shop keeps its tables in a schema of its own, away from anything else in the database.
+DB_SCHEMA = os.getenv("DB_SCHEMA", "pulse")
+if not DB_SCHEMA.isidentifier():
+    raise RuntimeError("DB_SCHEMA may contain only letters, digits and underscores.")
+# Days of simulated history to create the first time the server starts.
+HISTORY_DAYS = float(os.getenv("HISTORY_DAYS", "120"))
+
 TIMEZONE = os.getenv("SHOP_TIMEZONE", "Asia/Kolkata")
 TZ = ZoneInfo(TIMEZONE)
 

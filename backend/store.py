@@ -44,7 +44,8 @@ def save_stock(conn: Connection, shop: Shop, skus=None) -> None:
         ), [{"sku_id": s, **shop.stock[s]} for s in skus])
 
 
-def simulate(conn: Connection, shop: Shop, spans: list[tuple[datetime, datetime]]) -> int:
+def simulate(conn: Connection, shop: Shop, spans: list[tuple[datetime, datetime]],
+             commit=True) -> int:
     """Trade through each span of time in turn and save the result."""
     total, batch = 0, []
     for start, end in spans:
@@ -58,7 +59,8 @@ def simulate(conn: Connection, shop: Shop, spans: list[tuple[datetime, datetime]
                 batch = []
     save_orders(conn, batch)
     save_stock(conn, shop)
-    conn.commit()
+    if commit:
+        conn.commit()
     return total
 
 
@@ -72,7 +74,7 @@ def fill_gap(conn: Connection, max_days: float, now: datetime | None = None, rng
 
 
 def fill_history(conn: Connection, days: float, now: datetime | None = None, rng=None,
-                 quiet=timedelta(hours=2)) -> int:
+                 quiet=timedelta(hours=2), commit=True) -> int:
     """Add orders wherever the last `days` have over two hours without a sale.
 
     A server that sleeps between visits leaves a patchy history that no forecast
@@ -89,4 +91,4 @@ def fill_history(conn: Connection, days: float, now: datetime | None = None, rng
     if not spans:
         return 0
     shop = load_shop(conn, rng)
-    return simulate(conn, Shop(shop.products, {}, shop.rng), spans)
+    return simulate(conn, Shop(shop.products, {}, shop.rng), spans, commit)

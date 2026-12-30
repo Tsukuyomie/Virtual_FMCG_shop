@@ -1,17 +1,21 @@
 """Runs the shop live in the background and tells open dashboards about each sale."""
 import asyncio
 import logging
+import uuid
+from contextlib import suppress
 from datetime import datetime
 
 from sqlalchemy import text
 
-from config import CATCHUP_DAYS, TZ
+from config import CATCHUP_DAYS, DB_SCHEMA, HISTORY_DAYS, TZ
 from database import engine
-from store import fill_gap, load_shop, save_orders, save_stock
+from migrate import migrate
+from store import fill_gap, fill_history, load_shop, save_orders, save_stock
 from websocket_manager import manager
 
 logger = logging.getLogger("simulator")
-LOCK_ID = 748_201  # one simulator at a time, even if several servers are running
+SETUP_LOCK = 748_201
+SERVER = uuid.uuid4().hex  # one simulator at a time, even if several servers are running
 
 
 def sale_message(shop, order_id: int, order: list[dict]) -> dict:
@@ -25,46 +29,84 @@ def sale_message(shop, order_id: int, order: list[dict]) -> dict:
     }
 
 
-def serve_one(conn, shop) -> dict | None:
+def set_up() -> int | None:
+    """First start: create the tables and a history. Everything is saved at once
+    or not at all. Returns None if the shop already exists."""
+    with engine.begin() as conn:
+        conn.execute(text("SELECT pg_advisory_xact_lock(:id)"), {"id": SETUP_LOCK})
+        exists = conn.execute(text("SELECT to_regclass(:view)"),
+                              {"view": f'"{DB_SCHEMA}".order_lines'}).scalar()
+        if exists:
+            return None
+        migrate(conn)
+        return fill_history(conn, HISTORY_DAYS, commit=False)
+
+
+def hold_lease(seconds: int) -> bool:
+    """Become, or stay, the one server that runs the simulator."""
+    with engine.begin() as conn:
+        return conn.execute(text("""
+            INSERT INTO simulator_lease (id, holder, expires)
+            VALUES (1, :me, NOW() + :s * INTERVAL '1 second')
+            ON CONFLICT (id) DO UPDATE SET holder = EXCLUDED.holder, expires = EXCLUDED.expires
+            WHERE simulator_lease.holder = :me OR simulator_lease.expires < NOW()
+            RETURNING 1
+        """), {"me": SERVER, "s": seconds}).scalar() is not None
+
+
+def release_lease() -> None:
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM simulator_lease WHERE holder = :me"), {"me": SERVER})
+
+
+def catch_up():
+    with engine.connect() as conn:
+        added = fill_gap(conn, CATCHUP_DAYS)
+        return added, load_shop(conn)
+
+
+def serve_one(shop) -> dict | None:
     order = shop.serve_customer(datetime.now(TZ))
-    order_ids = save_orders(conn, [order] if order else [])
-    save_stock(conn, shop, {line["sku_id"] for line in order})
-    conn.commit()
+    with engine.begin() as conn:
+        order_ids = save_orders(conn, [order] if order else [])
+        save_stock(conn, shop, {line["sku_id"] for line in order})
     return sale_message(shop, order_ids[0], order) if order else None
 
 
 async def trade() -> None:
-    # The lock belongs to this connection, so losing the connection releases it.
-    conn = await asyncio.to_thread(engine.connect)
-    try:
-        locked = (await asyncio.to_thread(
-            conn.execute, text("SELECT pg_try_advisory_lock(:id)"), {"id": LOCK_ID})).scalar()
-        conn.commit()
-        if not locked:
-            logger.info("Another server is running the simulator; waiting.")
-            await asyncio.sleep(30)
-            return
-        added = await asyncio.to_thread(fill_gap, conn, CATCHUP_DAYS)
-        logger.info("Caught up on %s orders", added)
-        await manager.broadcast({"type": "REFRESH"})
-        shop = await asyncio.to_thread(load_shop, conn)
-        while True:
-            await asyncio.sleep(shop.seconds_to_next(datetime.now(TZ)))
-            message = await asyncio.to_thread(serve_one, conn, shop)
-            if message:
-                await manager.broadcast(message)
-    finally:
-        # Close for real: returning it to the pool would keep the lock.
-        conn.invalidate()
-        conn.close()
+    if not await asyncio.to_thread(hold_lease, 300):
+        logger.info("Another server is running the simulator; waiting.")
+        await asyncio.sleep(20)
+        return
+    added, shop = await asyncio.to_thread(catch_up)
+    logger.info("Caught up on %s orders", added)
+    await manager.broadcast({"type": "REFRESH"})
+    while True:
+        wait = shop.seconds_to_next(datetime.now(TZ))
+        while wait > 0:
+            if not await asyncio.to_thread(hold_lease, 60):
+                return
+            await asyncio.sleep(min(wait, 20))
+            wait -= 20
+        message = await asyncio.to_thread(serve_one, shop)
+        if message:
+            await manager.broadcast(message)
 
 
 async def run_simulation() -> None:
-    while True:
-        try:
-            await trade()
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("Simulator stopped; retrying in 15 seconds")
-            await asyncio.sleep(15)
+    ready = False
+    try:
+        while True:
+            try:
+                if not ready:
+                    created = await asyncio.to_thread(set_up)
+                    if created is not None:
+                        logger.info("Opened a new shop with %s past orders", created)
+                    ready = True
+                await trade()
+            except Exception:
+                logger.exception("Simulator stopped; retrying in 15 seconds")
+                await asyncio.sleep(15)
+    finally:
+        with suppress(Exception):
+            release_lease()

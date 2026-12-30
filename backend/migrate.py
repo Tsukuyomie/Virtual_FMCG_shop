@@ -1,4 +1,4 @@
-"""Create or upgrade the database. Safe to run more than once.
+"""Create or upgrade the tables in DB_SCHEMA. Safe to run more than once.
 
     python migrate.py            # apply
     python migrate.py --dry-run  # do everything, print the result, then undo it
@@ -12,7 +12,7 @@ import numpy as np
 from sqlalchemy import Connection, text
 
 from catalog import product_type, starter_products
-from config import TIMEZONE
+from config import DB_SCHEMA, TIMEZONE
 
 BULK_LOAD = "INITIAL_LOAD"  # store_id of the CSV import: daily totals, not customer orders
 
@@ -35,6 +35,9 @@ CREATE TABLE IF NOT EXISTS inventory (
     sku_id TEXT PRIMARY KEY, on_hand INTEGER NOT NULL, reorder_point INTEGER NOT NULL,
     order_up_to INTEGER NOT NULL, lead_time_days INTEGER NOT NULL,
     on_order INTEGER NOT NULL DEFAULT 0, eta TIMESTAMPTZ
+);
+CREATE TABLE IF NOT EXISTS simulator_lease (
+    id INTEGER PRIMARY KEY, holder TEXT NOT NULL, expires TIMESTAMPTZ NOT NULL
 );
 """
 
@@ -75,6 +78,7 @@ def column_type(conn: Connection, table: str, column: str) -> str:
 
 def migrate(conn: Connection) -> dict:
     conn.execute(text("SET LOCAL TIME ZONE 'UTC'"))
+    conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{DB_SCHEMA}"'))
     conn.execute(text("DROP VIEW IF EXISTS order_lines"))
     for statement in TABLES.split(";"):
         if statement.strip():
