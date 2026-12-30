@@ -1,28 +1,25 @@
 from fastapi import WebSocket
-from typing import List
+
 
 class ConnectionManager:
+    """Every browser tab that is watching the dashboard."""
+
     def __init__(self):
-        # This list tracks every browser tab currently viewing your dashboard
-        self.active_connections: List[WebSocket] = []
+        self.active: set[WebSocket] = set()
 
-    async def connect(self, websocket: WebSocket):
+    async def connect(self, websocket: WebSocket) -> None:
         await websocket.accept()
-        self.active_connections.append(websocket)
+        self.active.add(websocket)
 
-    def disconnect(self, websocket: WebSocket):
-        if websocket in self.active_connections:
-            self.active_connections.remove(websocket)
+    def disconnect(self, websocket: WebSocket) -> None:
+        self.active.discard(websocket)
 
-    async def broadcast(self, message: dict):
-        # Loop through every open connection and send the update
-        for connection in self.active_connections:
+    async def broadcast(self, message: dict) -> None:
+        for websocket in list(self.active):
             try:
-                # send_json automatically handles the string conversion for React
-                await connection.send_json(message)
+                await websocket.send_json(message)
             except Exception:
-                # If a connection is broken (e.g., user closed tab), we skip it
-                continue
+                self.disconnect(websocket)
 
-# This instance is imported by main.py to send the live sales
+
 manager = ConnectionManager()

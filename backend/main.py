@@ -1,197 +1,170 @@
-from fastapi import FastAPI, WebSocket
-from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import text
-from database import engine
-from websocket_manager import manager
-from simulator import run_simulation 
 import asyncio
 import logging
-from datetime import datetime
+import threading
+import time
+from contextlib import asynccontextmanager, suppress
+from datetime import date, datetime
 
-# Setup logging to see detailed errors in Render logs
+from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+
+import analytics
+import ask as questions
+import forecasting
+from catalog import CATEGORIES
+from config import ALLOWED_ORIGINS, RUN_SIMULATOR, TIMEZONE, TZ
+from database import engine
+from periods import Period, parse_period
+from simulator import run_simulation
+from websocket_manager import manager
+
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("api")
 
-app = FastAPI()
 
-# 1. CORS Configuration
-# Allows your Vercel frontend to communicate with this Render backend
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    task = asyncio.create_task(run_simulation()) if RUN_SIMULATOR else None
+    yield
+    if task:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
 
-# 2. Startup Event
-@app.on_event("startup")
-async def startup_event():
-    logger.info("🚀 FMCG Backend Starting...")
-    # Kicks off the background simulation loop
-    asyncio.create_task(run_simulation())
 
-# --- DIAGNOSTIC ROUTE ---
+app = FastAPI(title="FMCG Pulse API", version="2.0.0", lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=ALLOWED_ORIGINS, allow_methods=["GET"])
+
+
+@app.exception_handler(SQLAlchemyError)
+def database_error(_, error: SQLAlchemyError):
+    """Say that something is wrong instead of showing zero sales."""
+    logger.error("Database error: %s", error)
+    missing = "order_lines" in str(error) or "inventory" in str(error)
+    detail = ("The database needs upgrading: run migrate.py." if missing
+              else "The database is unavailable.")
+    return JSONResponse({"detail": detail}, status_code=503)
+
+
+@app.exception_handler(ValueError)
+def bad_request(_, error: ValueError):
+    return JSONResponse({"detail": str(error)}, status_code=422)
+
+
+_cache: dict = {}
+_cache_lock = threading.Lock()
+
+
+def cached(seconds: float, function, *args, key=None):
+    """Run function(connection, *args), reusing a recent result."""
+    key, now = (function.__qualname__, key or args), time.monotonic()
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit and hit[0] > now:
+            return hit[1]
+    with engine.connect() as conn:
+        result = function(conn, *args)
+    with _cache_lock:
+        if len(_cache) > 300:
+            _cache.clear()
+        _cache[key] = (now + seconds, result)
+    return result
+
+
+def freshness(period: Period) -> float:
+    """Seconds a result may be reused. One more sale barely moves a long period."""
+    return 1 if period.days <= 2 else 15 if period.days <= 7 else 120
+
+
+def known(category: str | None) -> str | None:
+    if category and category not in CATEGORIES:
+        raise ValueError(f"Unknown category '{category}'.")
+    return category or None
+
+
 @app.get("/")
-def health_check():
-    return {
-        "status": "online", 
-        "timestamp": datetime.now().isoformat(), 
-        "info": "FMCG Intelligence API Persistent Mode"
-    }
+def home():
+    return {"status": "online", "docs": "/docs", "timezone": TIMEZONE}
 
-# --- HTTP API ROUTES ---
 
-@app.get("/kpi")
-def get_kpis():
-    try:
-        with engine.connect() as conn:
-            # Main KPI Query - Using ::timestamp to handle text-based dates
-            query = text("""
-                SELECT 
-                    COALESCE(SUM(total_price), 0) as revenue,
-                    COALESCE(SUM(total_price) * 0.25, 0) as profit,
-                    COUNT(*) as orders,
-                    COALESCE(AVG(total_price), 0) as aov
-                FROM sales_transactions
-                WHERE sales_date::timestamp >= (CURRENT_TIMESTAMP - INTERVAL '24 hours')
-            """)
-            res = conn.execute(query).fetchone()
-            
-            # Top Category Query
-            cat_query = text("""
-                SELECT m.category FROM sales_transactions s 
-                JOIN sku_master m ON s.sku_id = m.sku_id 
-                WHERE s.sales_date::timestamp >= (CURRENT_TIMESTAMP - INTERVAL '24 hours')
-                GROUP BY m.category ORDER BY SUM(s.total_price) DESC LIMIT 1
-            """)
-            top_cat_res = conn.execute(cat_query).fetchone()
-            top_cat = top_cat_res[0] if top_cat_res else "N/A"
+@app.get("/health")
+def health():
+    with engine.connect() as conn:
+        last = conn.execute(text("SELECT MAX(sales_date) FROM order_lines")).scalar()
+    return {"status": "ok", "last_sale": last, "time": datetime.now(TZ)}
 
-            # Safe Inventory Check (won't crash if table is missing)
-            low_stock = 0
-            try:
-                low_stock = conn.execute(text("SELECT COUNT(*) FROM inventory_snapshot WHERE stock_on_hand < 50")).scalar()
-            except Exception:
-                low_stock = 0
 
-            return {
-                "revenue": round(float(res[0]), 2),
-                "profit": round(float(res[1]), 2),
-                "orders": int(res[2]),
-                "aov": round(float(res[3]), 2),
-                "top_category": top_cat,
-                "low_stock_count": int(low_stock or 0)
-            }
-    except Exception as e:
-        logger.error(f"❌ KPI Error: {e}")
-        return {"revenue": 0, "profit": 0, "orders": 0, "aov": 0, "top_category": "Error", "low_stock_count": 0}
+@app.get("/overview")
+def overview(range: str = "today", start: date | None = None, end: date | None = None,
+             category: str | None = None):
+    period, category = parse_period(range, start, end), known(category)
+    return cached(freshness(period), analytics.overview, period, category,
+                  key=(period.start, period.end.date(), category))
 
-@app.get("/hourly_sales")
-def hourly_sales():
-    try:
-        with engine.connect() as conn:
-            # Extracts hour from text-based dates for the Line Chart
-            rows = conn.execute(text("""
-                SELECT EXTRACT(HOUR FROM sales_date::timestamp) as hr, 
-                       SUM(total_price) as rev,
-                       SUM(total_price * 0.25) as prof
-                FROM sales_transactions
-                WHERE sales_date::timestamp >= CURRENT_DATE
-                GROUP BY hr ORDER BY hr
-            """)).fetchall()
-        
-        db_data = {int(r[0]): {"revenue": float(r[1]), "profit": float(r[2])} for r in rows}
-        return [{"hour": f"{h}:00", 
-                 "revenue": db_data.get(h, {}).get("revenue", 0),
-                 "profit": db_data.get(h, {}).get("profit", 0)} for h in range(0, 24)]
-    except Exception as e:
-        logger.error(f"❌ Hourly Sales Error: {e}")
-        return []
 
-@app.get("/category_performance")
-def category_performance():
-    try:
-        with engine.connect() as conn:
-            # Category performance for Bar Chart
-            rows = conn.execute(text("""
-                SELECT m.category, SUM(s.total_price) as revenue
-                FROM sales_transactions s
-                JOIN sku_master m ON s.sku_id = m.sku_id
-                WHERE s.sales_date::timestamp >= (CURRENT_TIMESTAMP - INTERVAL '7 days')
-                GROUP BY m.category
-                ORDER BY revenue DESC LIMIT 5
-            """)).fetchall()
-        return [{"category": r[0], "revenue": float(r[1])} for r in rows]
-    except Exception as e:
-        logger.error(f"❌ Category Error: {e}")
-        return []
+@app.get("/products")
+def products(range: str = "today", start: date | None = None, end: date | None = None,
+             category: str | None = None):
+    period, category = parse_period(range, start, end), known(category)
+    return cached(freshness(period), analytics.products, period, category,
+                  key=(period.start, period.end.date(), category))
 
-@app.get("/basket_distribution")
-def basket_distribution():
-    try:
-        with engine.connect() as conn:
-            # Analyze basket size distribution
-            rows = conn.execute(text("""
-                SELECT item_count, COUNT(*) as freq
-                FROM (
-                    SELECT sales_date, COUNT(*) as item_count
-                    FROM sales_transactions
-                    GROUP BY sales_date
-                ) t
-                GROUP BY item_count ORDER BY item_count
-            """)).fetchall()
-        return [{"items": r[0], "frequency": int(r[1])} for r in rows]
-    except Exception as e:
-        logger.error(f"❌ Basket Error: {e}")
-        return []
 
-@app.get("/time_of_day_sales")
-def time_of_day_sales():
-    try:
-        with engine.connect() as conn:
-            rows = conn.execute(text("""
-                SELECT 
-                    CASE 
-                        WHEN EXTRACT(HOUR FROM sales_date::timestamp) BETWEEN 6 AND 11 THEN 'Morning'
-                        WHEN EXTRACT(HOUR FROM sales_date::timestamp) BETWEEN 12 AND 17 THEN 'Afternoon'
-                        ELSE 'Evening'
-                    END as period,
-                    SUM(total_price) as revenue
-                FROM sales_transactions
-                GROUP BY period
-            """)).fetchall()
-        return [{"name": r[0], "value": float(r[1])} for r in rows]
-    except Exception:
-        return []
+@app.get("/recent")
+def recent(limit: int = Query(12, ge=1, le=50)):
+    with engine.connect() as conn:
+        return analytics.rows(conn, """
+            SELECT order_id, MIN(sales_date) AS time, SUM(revenue)::float AS total,
+                   json_agg(json_build_object('name', product_name, 'units', units,
+                                              'category', category)) AS items
+            FROM order_lines WHERE order_id IN (
+                SELECT order_id FROM (SELECT order_id, MAX(sales_date) AS t FROM order_lines
+                    WHERE sales_date > NOW() - INTERVAL '2 days' GROUP BY order_id) latest
+                ORDER BY t DESC LIMIT :limit)
+            GROUP BY order_id ORDER BY time DESC
+        """, limit=limit)
 
-@app.get("/profit_distribution")
-def profit_distribution():
-    try:
-        with engine.connect() as conn:
-            rows = conn.execute(text("""
-                SELECT sales_date::DATE as dt, 
-                       MIN(total_price * 0.25) as min_p, 
-                       MAX(total_price * 0.25) as max_p, 
-                       AVG(total_price * 0.25) as avg_p
-                FROM sales_transactions
-                GROUP BY dt ORDER BY dt DESC LIMIT 7
-            """)).fetchall()
-        return [{"date": str(r[0]), "min": float(r[1]), "max": float(r[2]), "avg": float(r[3])} for r in rows]
-    except Exception:
-        return []
 
-# 4. WebSocket Endpoint
+@app.get("/busy-hours")
+def busy_hours(category: str | None = None):
+    return cached(600, analytics.busy_hours, known(category))
+
+
+@app.get("/inventory")
+def inventory(category: str | None = None):
+    return cached(60, forecasting.inventory, known(category))
+
+
+@app.get("/forecast")
+def forecast(category: str | None = None):
+    return cached(600, forecasting.forecast, known(category))
+
+
+@app.get("/bought-together")
+def bought_together():
+    return cached(1800, analytics.bought_together)
+
+
+@app.get("/anomalies")
+def anomalies():
+    return cached(1800, analytics.anomalies)
+
+
+@app.get("/ask")
+def ask(q: str = Query(min_length=2, max_length=200)):
+    return cached(60, questions.answer, q)
+
+
 @app.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket):
+async def live(websocket: WebSocket):
     await manager.connect(websocket)
-    logger.info(f"✅ WS Client Connected. Active: {len(manager.active_connections)}")
     try:
         while True:
-            # Keep the connection open and listen for pings
             await websocket.receive_text()
-    except Exception:
+    except WebSocketDisconnect:
         pass
     finally:
         manager.disconnect(websocket)
-        logger.info("🔌 WS Client Disconnected")

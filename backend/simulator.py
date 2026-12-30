@@ -1,87 +1,70 @@
+"""Runs the shop live in the background and tells open dashboards about each sale."""
 import asyncio
-import random
-import numpy as np
+import logging
 from datetime import datetime
+
 from sqlalchemy import text
+
+from config import CATCHUP_DAYS, TZ
 from database import engine
+from store import fill_gap, load_shop, save_orders, save_stock
 from websocket_manager import manager
 
-async def run_simulation():
-    print(f"🚀 Simulation Started (Authentic Corner Shop Mode)...")
-    
+logger = logging.getLogger("simulator")
+LOCK_ID = 748_201  # one simulator at a time, even if several servers are running
+
+
+def sale_message(shop, order_id: int, order: list[dict]) -> dict:
+    products = {p["sku_id"]: p for p in shop.products}
+    return {
+        "type": "SALE", "order_id": order_id, "time": order[0]["sales_date"].isoformat(),
+        "total": round(sum(line["total_price"] for line in order), 2),
+        "items": [{"name": products[line["sku_id"]]["product_name"],
+                   "category": products[line["sku_id"]]["category"],
+                   "units": line["units_sold"]} for line in order],
+    }
+
+
+def serve_one(conn, shop) -> dict | None:
+    order = shop.serve_customer(datetime.now(TZ))
+    order_ids = save_orders(conn, [order] if order else [])
+    save_stock(conn, shop, {line["sku_id"] for line in order})
+    conn.commit()
+    return sale_message(shop, order_ids[0], order) if order else None
+
+
+async def trade() -> None:
+    # The lock belongs to this connection, so losing the connection releases it.
+    conn = await asyncio.to_thread(engine.connect)
+    try:
+        locked = (await asyncio.to_thread(
+            conn.execute, text("SELECT pg_try_advisory_lock(:id)"), {"id": LOCK_ID})).scalar()
+        conn.commit()
+        if not locked:
+            logger.info("Another server is running the simulator; waiting.")
+            await asyncio.sleep(30)
+            return
+        added = await asyncio.to_thread(fill_gap, conn, CATCHUP_DAYS)
+        logger.info("Caught up on %s orders", added)
+        await manager.broadcast({"type": "REFRESH"})
+        shop = await asyncio.to_thread(load_shop, conn)
+        while True:
+            await asyncio.sleep(shop.seconds_to_next(datetime.now(TZ)))
+            message = await asyncio.to_thread(serve_one, conn, shop)
+            if message:
+                await manager.broadcast(message)
+    finally:
+        # Close for real: returning it to the pool would keep the lock.
+        conn.invalidate()
+        conn.close()
+
+
+async def run_simulation() -> None:
     while True:
         try:
-            # HEARTBEAT: Send a PING to keep Render connection alive while we wait
-            await manager.broadcast({"type": "PING"})
-
-            with engine.connect() as conn:
-                # 1. Randomize Basket Size (1-3 items)
-                num_items = random.choices([1, 2, 3], weights=[70, 20, 10])[0]
-
-                # 2. Pick distinct products from your database
-                query = text(f"""
-                    SELECT sku_id, product_name, base_price 
-                    FROM sku_master 
-                    ORDER BY RANDOM() 
-                    LIMIT {num_items}
-                """)
-                rows = conn.execute(query).fetchall()
-
-                total_basket_price = 0
-                item_names = []
-
-                for row in rows:
-                    sku_id, product_name, base_price = row
-                    
-                    # 3. Units & Pricing logic
-                    units_sold = random.choices([1, 2], weights=[90, 10])[0]
-                    price_variation = np.random.uniform(0.99, 1.01)
-                    sell_price = round(float(base_price) * price_variation, 2)
-                    line_total = round(units_sold * sell_price, 2)
-                    
-                    total_basket_price += line_total
-                    item_names.append(f"{units_sold}x {product_name}")
-
-                    # 4. Record to Database (Using full timestamp for hourly charts)
-                    # This ensures data is PERSISTENT and doesn't reset on refresh
-                    conn.execute(text("""
-                        INSERT INTO sales_transactions 
-                        (sales_date, sku_id, store_id, units_sold, unit_price, total_price, discount, channel)
-                        VALUES 
-                        (:sales_date, :sku_id, :store_id, :units_sold, :unit_price, :total_price, :discount, :channel)
-                    """), {
-                        "sales_date": datetime.now(), 
-                        "sku_id": sku_id,
-                        "store_id": "STORE_MAIN",
-                        "units_sold": units_sold,
-                        "unit_price": sell_price,
-                        "total_price": line_total,
-                        "discount": 0,
-                        "channel": "Retail"
-                    })
-                
-                # Commit the transaction to the database
-                conn.commit()
-
-                # 5. Broadcast to Dashboard via WebSocket
-                timestamp = datetime.now().strftime("%H:%M:%S")
-                summary = f"New Customer: {', '.join(item_names)}"
-                
-                await manager.broadcast({
-                    "type": "SALE",
-                    "message": summary,
-                    "total_price": round(total_basket_price, 2),
-                    "time": timestamp
-                })
-                
-                print(f"📡 Broadcasted: {summary} (₹{total_basket_price})")
-
-            # 6. TIMING: Wait between customers
-            # Shortened slightly for testing, change to (120, 300) for "Slow" mode later
-            wait_time = random.randint(30, 60) 
-            print(f"Next customer in {wait_time}s...")
-            await asyncio.sleep(wait_time)
-
-        except Exception as e:
-            print(f"⚠️ Simulation Error: {e}")
-            await asyncio.sleep(10)
+            await trade()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Simulator stopped; retrying in 15 seconds")
+            await asyncio.sleep(15)
